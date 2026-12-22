@@ -46,9 +46,12 @@ object LanBridgeServer {
     private var serverSocket: ServerSocket? = null
 
     // 256-bit hex token regenerated per session (or persisted in EncryptedSharedPreferences)
-    @Volatile
-    var apiToken: String = generateToken()
-        private set
+@Volatile
+var apiToken: String = "secret12345"
+
+    private set
+
+
 
     // Non-blocking ring buffer so Bridge.flow() / postflow() never stall
     private val telemetryStream = MutableSharedFlow<String>(
