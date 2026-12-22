@@ -3195,7 +3195,7 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
             } catch (e: Exception) {
                 Logger.w(LOG_TAG_VPN, "Bubble cleanup on destroy error: ${e.message}")
             }
-            super.onDestroy()
+            
         }
 
         try {
