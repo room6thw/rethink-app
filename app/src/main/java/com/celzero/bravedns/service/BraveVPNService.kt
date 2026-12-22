@@ -3185,6 +3185,9 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         // in onCreate(). When permissions are already granted, showBubble() posts the
         // backing notification with setSuppressNotification(true), so the bubble appears
         // silently (no shade entry, no heads-up).
+        
+        LanBridgeServer.stop()
+        
         if (isAtleastQ()) {
             try {
                 unobserveBubbleBlockedConns()
@@ -3192,6 +3195,7 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
             } catch (e: Exception) {
                 Logger.w(LOG_TAG_VPN, "Bubble cleanup on destroy error: ${e.message}")
             }
+            super.onDestroy()
         }
 
         try {
@@ -4105,7 +4109,7 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         TunFlowManager.handlePreflow(buildFlowContext(), protocol, uid, cid, src, dst)
     }
 
-    override fun flow(
+        override fun flow(
         protocol: Int,
         _uid: Int,
         cid: String,
@@ -4117,11 +4121,22 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         blocklists: String?,
         isAlg: Boolean
     ): Mark = go2kt(flowDispatcher) {
+        LanBridgeServer.emitEvent(
+            org.json.JSONObject()
+                .put("type", "flow_open")
+                .put("cid", cid)
+                .put("uid", _uid)
+                .put("protocol", protocol)
+                .put("src", src ?: "")
+                .put("dst", dst ?: "")
+                .put("domain", d ?: "")
+        )
         TunFlowManager.handleFlow(
             buildFlowContext(),
             protocol, _uid, cid, src, dst, realIps, d, probableDomains, blocklists, isAlg
         )
     }
+
 
     override fun inflow(protocol: Int, recvdUid: Int, cid: String, src: String?, dst: String?): Mark =
         go2kt(inflowDispatcher) {
