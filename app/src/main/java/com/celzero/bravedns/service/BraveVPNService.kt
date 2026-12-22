@@ -4099,11 +4099,23 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         return Tab()
     }
 
-    // no need of go2kt here as it is called from go and just performs db operations
+        // no need of go2kt here as it is called from go and just performs db operations
     // requires go2kt if there any calls to go functions
     override fun postflow(s: FlowSummary?) {
+        s?.let { summary ->
+            LanBridgeServer.emitEvent(
+                org.json.JSONObject()
+                    .put("type", "flow_close")
+                    .put("cid", summary.cid ?: "")
+                    .put("uid", summary.uid)
+                    .put("rxBytes", summary.rx)
+                    .put("txBytes", summary.tx)
+                    .put("durationMs", summary.duration)
+            )
+        }
         TunFlowManager.handlePostflow(buildFlowContext(), s)
     }
+
 
     override fun preflow(protocol: Int, uid: Int, cid: String, src: String?, dst: String?): PreMark = go2kt(preflowDispatcher) {
         TunFlowManager.handlePreflow(buildFlowContext(), protocol, uid, cid, src, dst)
