@@ -1,4 +1,3 @@
-
 package com.celzero.bravedns.service
 
 import android.content.Context
@@ -408,4 +407,3 @@ object LanBridgeServer {
         return null
     }
 }
-
