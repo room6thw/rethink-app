@@ -1,3 +1,5 @@
+
+
 /*
  * Copyright 2019 Jigsaw Operations LLC
  * Copyright 2020 RethinkDNS and its authors
@@ -765,6 +767,8 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         io("nlt") {
             Log.d(LOG_BATCH_LOGGER, "vpn: restart $vpnScope")
             netLogTracker.restart(vpnScope)
+        LanBridgeServer.start(this, this, appInfoRepository, { vpnAdapter })
+
         }
 
         // Warm the activity-wall cache (trailing 24 hours of 10-minute
