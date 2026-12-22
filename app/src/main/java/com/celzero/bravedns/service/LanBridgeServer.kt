@@ -1,8 +1,10 @@
 package com.celzero.bravedns.service
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.VpnService
 import android.util.Base64
+import android.util.Log
 import com.celzero.bravedns.database.AppInfo
 import com.celzero.bravedns.database.AppInfoRepository
 import com.celzero.bravedns.net.go.GoVpnAdapter
@@ -13,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -30,30 +33,29 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Lightweight LAN Control Plane & Telemetry Streamer for RethinkDNS.
- * Exposes REST + WebSocket on port 8443 without adding external dependencies.
+ * Complete LAN Control Plane, Telemetry Streamer & Persistent Data Quota Enforcer.
+ * Exposes REST + RFC 6455 WebSocket on port 8443 without external dependencies.
  */
 object LanBridgeServer {
 
     private const val DEFAULT_PORT = 8443
     private const val WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private const val PREFS_QUOTAS = "ultralight_quotas"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverJob: Job? = null
+    private var quotaFlushJob: Job? = null
     private var serverSocket: ServerSocket? = null
 
-    // 256-bit hex token regenerated per session (or persisted in EncryptedSharedPreferences)
-@Volatile
-var apiToken: String = "secret12345"
+    @Volatile
+    var apiToken: String = generateToken()
+        private set
 
-    private set
-
-
-
-    // Non-blocking ring buffer so Bridge.flow() / postflow() never stall
     private val telemetryStream = MutableSharedFlow<String>(
         replay = 0,
         extraBufferCapacity = 512,
@@ -62,6 +64,16 @@ var apiToken: String = "secret12345"
 
     private val wsClients = CopyOnWriteArrayList<BufferedOutputStream>()
 
+    // Persistent quota limits and cumulative usage counters per UID
+    private val sessionUsageBytes = ConcurrentHashMap<Int, AtomicLong>()
+    private val appQuotaLimits = ConcurrentHashMap<Int, Long>()
+    private val quotaTrippedUids = ConcurrentHashMap.newKeySet<Int>()
+
+    private var quotaPrefs: SharedPreferences? = null
+
+    @Volatile
+    private var dirtyUsage = false
+
     fun generateToken(): String {
         val bytes = ByteArray(32)
         SecureRandom().nextBytes(bytes)
@@ -69,7 +81,70 @@ var apiToken: String = "secret12345"
     }
 
     /**
-     * Call from BraveVPNService.onCreate() when Remote LAN Control is enabled.
+     * Loads saved quota limits and cumulative usage from SharedPreferences on VPN startup,
+     * and starts a 10-second background flusher so byte counters survive reboots without flash wear.
+     */
+    fun initQuotaPersistence(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_QUOTAS, Context.MODE_PRIVATE)
+        quotaPrefs = prefs
+
+        prefs.all.forEach { (key, value) ->
+            when {
+                key.startsWith("limit_") && value is Long -> {
+                    val uid = key.removePrefix("limit_").toIntOrNull() ?: return@forEach
+                    if (value > 0L) appQuotaLimits[uid] = value
+                }
+                key.startsWith("used_") && value is Long -> {
+                    val uid = key.removePrefix("used_").toIntOrNull() ?: return@forEach
+                    sessionUsageBytes[uid] = AtomicLong(value)
+                }
+                key.startsWith("tripped_") && value == true -> {
+                    val uid = key.removePrefix("tripped_").toIntOrNull() ?: return@forEach
+                    quotaTrippedUids.add(uid)
+                }
+            }
+        }
+
+        quotaFlushJob?.cancel()
+        quotaFlushJob = scope.launch {
+            while (isActive) {
+                delay(10_000L)
+                if (dirtyUsage) {
+                    dirtyUsage = false
+                    flushUsageToDisk()
+                }
+            }
+        }
+    }
+
+    private fun saveQuotaRuleToDisk(uid: Int, limitBytes: Long?, resetUsage: Boolean) {
+        val editor = quotaPrefs?.edit() ?: return
+        if (limitBytes == null || limitBytes <= 0L) {
+            editor.remove("limit_$uid")
+            editor.remove("tripped_$uid")
+        } else {
+            editor.putLong("limit_$uid", limitBytes)
+            editor.putBoolean("tripped_$uid", quotaTrippedUids.contains(uid))
+        }
+        if (resetUsage) {
+            editor.putLong("used_$uid", 0L)
+        }
+        editor.apply()
+    }
+
+    fun flushUsageToDisk() {
+        val editor = quotaPrefs?.edit() ?: return
+        sessionUsageBytes.forEach { (uid, counter) ->
+            editor.putLong("used_$uid", counter.get())
+        }
+        appQuotaLimits.keys.forEach { uid ->
+            editor.putBoolean("tripped_$uid", quotaTrippedUids.contains(uid))
+        }
+        editor.apply()
+    }
+
+    /**
+     * Called from BraveVPNService.onCreate().
      */
     fun start(
         context: Context,
@@ -78,6 +153,7 @@ var apiToken: String = "secret12345"
         getVpnAdapter: () -> GoVpnAdapter?,
         port: Int = DEFAULT_PORT
     ) {
+        initQuotaPersistence(context)
         if (serverJob?.isActive == true) return
 
         serverJob = scope.launch {
@@ -88,9 +164,9 @@ var apiToken: String = "secret12345"
                 ss.bind(InetSocketAddress(bindAddr, port))
                 serverSocket = ss
 
+                Log.i("LanBridge", "LAN_BRIDGE_READY url=http://${bindAddr.hostAddress}:$port token=$apiToken")
                 Logger.i(LOG_TAG_VPN, "LanBridgeServer listening on ${bindAddr.hostAddress}:$port")
 
-                // Broadcaster loop for connected WebSocket clients
                 launch {
                     telemetryStream.collect { jsonPayload ->
                         broadcastWsFrame(jsonPayload)
@@ -99,10 +175,9 @@ var apiToken: String = "secret12345"
 
                 while (isActive && !ss.isClosed) {
                     val client = ss.accept()
-                    // Prevent VPN from capturing or blocking our own LAN control socket
                     vpnService.protect(client)
                     launch {
-                        handleClient(client, context, appInfoRepository, getVpnAdapter)
+                        handleClient(client, appInfoRepository, getVpnAdapter)
                     }
                 }
             } catch (e: Exception) {
@@ -113,7 +188,13 @@ var apiToken: String = "secret12345"
         }
     }
 
+    /**
+     * Called from BraveVPNService.onDestroy().
+     */
     fun stop() {
+        flushUsageToDisk()
+        quotaFlushJob?.cancel()
+        quotaFlushJob = null
         serverJob?.cancel()
         serverJob = null
         wsClients.forEach { runCatching { it.close() } }
@@ -130,9 +211,46 @@ var apiToken: String = "secret12345"
         telemetryStream.tryEmit(event.toString())
     }
 
+    /**
+     * Called from BraveVPNService.postflow() with rx/tx byte counts when a flow closes.
+     */
+    fun recordUsage(
+        uid: Int,
+        rxBytes: Long,
+        txBytes: Long,
+        getVpnAdapter: () -> GoVpnAdapter?
+    ) {
+        if (uid <= 0) return
+        val added = rxBytes.coerceAtLeast(0L) + txBytes.coerceAtLeast(0L)
+        if (added > 0L) dirtyUsage = true
+
+        val total = sessionUsageBytes
+            .computeIfAbsent(uid) { AtomicLong(0L) }
+            .addAndGet(added)
+
+        val limitBytes = appQuotaLimits[uid] ?: return
+        if (limitBytes > 0L && total >= limitBytes && quotaTrippedUids.add(uid)) {
+            FirewallManager.updateFirewallStatus(
+                uid,
+                FirewallManager.FirewallStatus.BLOCK,
+                FirewallManager.ConnectionStatus.BOTH
+            )
+            getVpnAdapter()?.closeConnections(listOf(uid.toString()), isUid = true, "quota-exceeded")
+
+            saveQuotaRuleToDisk(uid, limitBytes, resetUsage = false)
+            flushUsageToDisk()
+
+            emitEvent(JSONObject().apply {
+                put("type", "quota_exceeded")
+                put("uid", uid)
+                put("usedBytes", total)
+                put("limitBytes", limitBytes)
+            })
+        }
+    }
+
     private suspend fun handleClient(
         socket: Socket,
-        context: Context,
         appInfoRepository: AppInfoRepository,
         getVpnAdapter: () -> GoVpnAdapter?
     ) {
@@ -159,13 +277,11 @@ var apiToken: String = "secret12345"
                 }
             }
 
-            // CORS preflight for browser-based Web Apps on your LAN
             if (method == "OPTIONS") {
                 writeHttpResponse(output, 204, "text/plain", "")
                 return
             }
 
-            // Authenticate via Authorization: Bearer <token> or ?token=<token> (for WebSockets)
             val authHeader = headers["authorization"]?.removePrefix("Bearer ")?.trim()
             val queryToken = fullPath.substringAfter("token=", "").substringBefore("&")
             val providedToken = authHeader ?: queryToken
@@ -175,16 +291,14 @@ var apiToken: String = "secret12345"
                 return
             }
 
-            // Handle WebSocket Upgrade on /ws/events
             if (path == "/ws/events" && headers["upgrade"]?.equals("websocket", ignoreCase = true) == true) {
                 val wsKey = headers["sec-websocket-key"] ?: return
-                sock.soTimeout = 0 // Keep persistent stream alive
+                sock.soTimeout = 0
                 performWsHandshake(output, wsKey)
                 wsClients.add(output)
                 try {
-                    // Block until client disconnects
                     while (input.read() != -1) {
-                        // Ignore client frames; server -> client telemetry stream
+                        // Keep persistent server -> client telemetry socket open
                     }
                 } finally {
                     wsClients.remove(output)
@@ -207,7 +321,6 @@ var apiToken: String = "secret12345"
             }
             val bodyStr = bodyBytes.toString(StandardCharsets.UTF_8)
 
-            // Route REST API calls
             when {
                 method == "GET" && path == "/api/v1/status" -> {
                     val netStat = getVpnAdapter()?.getNetStat()
@@ -249,7 +362,6 @@ var apiToken: String = "secret12345"
                         FirewallManager.ConnectionStatus.getStatus(connectionStatus)
                     )
 
-                    // Immediately kill active sockets for this UID so new rules apply now
                     if (req.optBoolean("killActiveConnections", true)) {
                         getVpnAdapter()?.closeConnections(listOf(uid.toString()), isUid = true, "lan-rule-update")
                     }
@@ -298,6 +410,45 @@ var apiToken: String = "secret12345"
                     writeHttpResponse(output, 200, "application/json", """{"ok":true}""")
                 }
 
+                method == "GET" && path == "/api/v1/quotas" -> {
+                    val obj = JSONObject()
+                    appQuotaLimits.forEach { (uid, limit) ->
+                        val used = sessionUsageBytes[uid]?.get() ?: 0L
+                        obj.put(uid.toString(), JSONObject().apply {
+                            put("limitBytes", limit)
+                            put("usedBytes", used)
+                            put("tripped", quotaTrippedUids.contains(uid))
+                        })
+                    }
+                    writeHttpResponse(output, 200, "application/json", obj.toString())
+                }
+
+                method == "POST" && path == "/api/v1/quotas" -> {
+                    val req = JSONObject(bodyStr)
+                    val uid = req.getInt("uid")
+                    val limitMb = req.getDouble("limitMb")
+                    val resetUsage = req.optBoolean("resetUsage", false)
+
+                    if (resetUsage) {
+                        sessionUsageBytes[uid]?.set(0L)
+                        quotaTrippedUids.remove(uid)
+                    }
+
+                    if (limitMb <= 0.0) {
+                        appQuotaLimits.remove(uid)
+                        quotaTrippedUids.remove(uid)
+                        saveQuotaRuleToDisk(uid, null, resetUsage)
+                    } else {
+                        val limitBytes = (limitMb * 1024.0 * 1024.0).toLong()
+                        appQuotaLimits[uid] = limitBytes
+                        quotaTrippedUids.remove(uid)
+                        saveQuotaRuleToDisk(uid, limitBytes, resetUsage)
+                        recordUsage(uid, 0L, 0L, getVpnAdapter)
+                    }
+
+                    writeHttpResponse(output, 200, "application/json", """{"ok":true}""")
+                }
+
                 method == "POST" && path == "/api/v1/connections/kill" -> {
                     val req = JSONObject(bodyStr)
                     val uid = req.getInt("uid")
@@ -330,7 +481,7 @@ var apiToken: String = "secret12345"
         if (wsClients.isEmpty()) return
         val payload = text.toByteArray(StandardCharsets.UTF_8)
         val frame = ByteArrayOutputStream()
-        frame.write(0x81) // FIN + Text frame
+        frame.write(0x81)
         when {
             payload.size <= 125 -> frame.write(payload.size)
             payload.size <= 65535 -> {
@@ -338,7 +489,7 @@ var apiToken: String = "secret12345"
                 frame.write((payload.size shr 8) and 0xFF)
                 frame.write(payload.size and 0xFF)
             }
-            else -> return // Drop oversized frame (>64 KB)
+            else -> return
         }
         frame.write(payload)
         val raw = frame.toByteArray()
